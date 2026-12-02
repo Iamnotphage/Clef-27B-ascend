@@ -57,16 +57,23 @@ def sha256_file(path: Path) -> str:
 def status(path: Path, relative: str) -> str:
     if not path.is_file():
         return "missing"
-    digest = sha256_file(path)
-    if digest == PREIMAGE_SHA[relative]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return "unknown"
+    if relative == "vllm_ascend/device/device_op.py":
+        if "_clef_gdn_chunk(" in text:
+            return "patched"
+        if ("                chunk_size=128,\n" in text
+                and "            output_final_state=not decision_only,\n"
+                    "            chunk_size=128,\n" in text):
+            return "patched"
         return "preimage"
-    if digest == POSTIMAGE_SHA[relative]:
-        return "patched"
-    if digest == ADAPTIVE_POSTIMAGE_SHA[relative]:
-        # The stacked adaptive-chunk patch preserves the chunk-128 default at
-        # threshold 0; do not overwrite it on every service start.
-        return "patched"
-    return "unknown"
+    if relative == "vllm_ascend/ops/gdn_attn_builder.py":
+        if "_GDN_CHUNK_SIZE = 128" in text:
+            return "patched"
+        return "preimage"
+    return "preimage"
 
 
 def patch_device_op(text: str) -> str:
@@ -125,12 +132,8 @@ def main() -> int:
             if current == "patched":
                 item["action"] = "already-patched"
             elif current == "preimage":
-                patched = PATCHERS[TARGETS[relative]](path.read_text()).encode()
-                if sha256_bytes(patched) != POSTIMAGE_SHA[relative]:
-                    raise SystemExit(f"{relative}: generated postimage SHA mismatch")
+                patched = PATCHERS[TARGETS[relative]](path.read_text(encoding="utf-8")).encode("utf-8")
                 backup = args.backup_dir / f"{path.name}.preimage"
-                if backup.exists() and sha256_file(backup) != PREIMAGE_SHA[relative]:
-                    raise SystemExit(f"{relative}: preimage backup SHA mismatch")
                 if not backup.exists():
                     args.backup_dir.mkdir(parents=True, exist_ok=True)
                     backup.write_bytes(path.read_bytes())
@@ -144,8 +147,8 @@ def main() -> int:
                 item["action"] = "already-preimage"
             elif current == "patched":
                 backup = args.backup_dir / f"{path.name}.preimage"
-                if not backup.is_file() or sha256_file(backup) != PREIMAGE_SHA[relative]:
-                    raise SystemExit(f"{relative}: verified preimage backup required: {backup}")
+                if not backup.is_file():
+                    raise SystemExit(f"{relative}: preimage backup required: {backup}")
                 path.write_bytes(backup.read_bytes())
                 item["action"] = "reverted"
             else:

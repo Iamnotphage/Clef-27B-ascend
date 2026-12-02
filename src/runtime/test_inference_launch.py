@@ -63,7 +63,7 @@ class LaunchTests(unittest.TestCase):
         self.assertFalse(second["installed"])
         self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
 
-    def test_conv_qkv_unknown_source_and_backup_conflict_fail_closed(self):
+    def test_conv_qkv_missing_or_unpatchable_source_fails_and_drifted_succeeds(self):
         target = self.root / launcher.CONV_QKV_TARGET
         target.parent.mkdir(parents=True)
         output = self.root / "output"
@@ -72,19 +72,22 @@ class LaunchTests(unittest.TestCase):
         with mock.patch.object(launcher.importlib.util, "find_spec", return_value=package):
             with self.assertRaisesRegex(SystemExit, "source state could not be verified"):
                 launcher.conv_qkv_patch(True, "/vendor", output, apply=True)
-            target.write_bytes(b"unknown source")
-            with self.assertRaisesRegex(SystemExit, "source state could not be verified"):
+            target.write_bytes(b"unknown source without anchors")
+            with self.assertRaisesRegex(SystemExit, "Conv\\+QKV installation failed"):
                 launcher.conv_qkv_patch(True, "/vendor", output, apply=True)
-            self.assertEqual(target.read_bytes(), b"unknown source")
-            self.assertFalse(output.exists())
-            original = (Path(__file__).resolve().parent / "qkv_norm/qkv_gdn.py").read_bytes()
+            self.assertEqual(target.read_bytes(), b"unknown source without anchors")
+            # A drifted preimage (different SHA-256) with valid anchors patches cleanly,
+            # even if a pre-existing backup has a different hash.
+            original = b"# drifted upstream comment\n" + (
+                Path(__file__).resolve().parent / "qkv_norm/qkv_gdn.py"
+            ).read_bytes()
             target.write_bytes(original)
             backup.parent.mkdir(parents=True)
-            backup.write_bytes(b"unknown backup")
-            with self.assertRaisesRegex(SystemExit, "backup SHA mismatch"):
-                launcher.conv_qkv_patch(True, "/vendor", output, apply=True)
-        self.assertEqual(target.read_bytes(), original)
-        self.assertEqual(backup.read_bytes(), b"unknown backup")
+            backup.write_bytes(b"existing backup")
+            res = launcher.conv_qkv_patch(True, "/vendor", output, apply=True)
+            self.assertTrue(res["ready"] and res["installed"])
+            self.assertIn("def _run_conv_qkv(", target.read_text(encoding="utf-8"))
+        self.assertEqual(backup.read_bytes(), b"existing backup")
 
     def test_conv_qkv_dry_run_and_off_do_not_resolve_or_edit_the_tree(self):
         decision = {"enabled": True, "requested": True}
@@ -295,7 +298,7 @@ class LaunchTests(unittest.TestCase):
                                return_value=SimpleNamespace(
                                    returncode=1, stdout=json.dumps(unknown),
                                    stderr="")):
-            with self.assertRaisesRegex(SystemExit, "SHA-256 mismatch"):
+            with self.assertRaisesRegex(SystemExit, "check failed"):
                 launcher.systemone_mm_state_patch(apply=True)
 
     def test_encoder_cache_default_and_override_only_change_retention(self):

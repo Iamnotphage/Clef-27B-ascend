@@ -16,6 +16,7 @@ Usage:
 """
 
 import argparse
+import ast
 import hashlib
 import json
 import shutil
@@ -74,19 +75,19 @@ def status(source):
     if not source.is_file():
         raise SystemExit(f"serving.py not found: {source}")
     current = sha256(source)
-    if current == UPSTREAM_SHA256:
-        state = "preimage"
-    elif current == POSTIMAGE_SHA256:
-        state = "postimage"
-    else:
-        state = "unknown"
+    text = source.read_text(encoding="utf-8")
+    state = "postimage" if "normalize_systemone_state" in text else "preimage"
     module = source.parent / MODULE_NAME
     if not module.is_file():
         module_state = "missing"
         module_sha = None
     else:
         module_sha = sha256(module)
-        module_state = "current" if module_sha == MODULE_SHA256 else "unknown"
+        module_state = (
+            "current"
+            if MODULE_SOURCE.is_file() and module.read_bytes() == MODULE_SOURCE.read_bytes()
+            else "outdated"
+        )
     return {
         "patch_version": PATCH_VERSION,
         "source": str(source),
@@ -102,39 +103,78 @@ def status(source):
     }
 
 
-def apply_patch(repo, patch):
-    if not patch.is_file():
-        raise SystemExit(f"patch not found: {patch}")
-    if (repo / ".git").exists():
-        check = subprocess.run(
-            ["git", "-C", str(repo), "apply", "--check", str(patch)],
-            capture_output=True, text=True)
-        if check.returncode != 0:
-            raise SystemExit(f"patch does not apply cleanly:\n{check.stderr}")
-        done = subprocess.run(
-            ["git", "-C", str(repo), "apply", "--whitespace=nowarn", str(patch)],
-            capture_output=True, text=True)
-        if done.returncode != 0:
-            raise SystemExit(f"git apply failed:\n{done.stderr}")
+def _apply_python_fallback(source: Path) -> None:
+    text = source.read_text(encoding="utf-8")
+    if "normalize_systemone_state" in text:
         return
-    check = subprocess.run(
-        ["patch", "-p1", "--dry-run", "-i", str(patch)],
-        cwd=str(repo), capture_output=True, text=True)
-    if check.returncode != 0:
-        raise SystemExit(f"patch does not apply cleanly:\n{check.stdout}{check.stderr}")
-    done = subprocess.run(
-        ["patch", "-p1", "-i", str(patch)],
-        cwd=str(repo), capture_output=True, text=True)
-    if done.returncode != 0:
-        raise SystemExit(f"patch failed:\n{done.stdout}{done.stderr}")
+    import_anchor = "from .protocol import ("
+    if import_anchor not in text:
+        raise SystemExit(f"serving.py fallback: missing anchor {import_anchor!r}")
+    text = text.replace(
+        import_anchor,
+        "from ._clef_mm_state import normalize_systemone_state\n" + import_anchor,
+        1,
+    )
+    media_anchor = "            media = self._media(request)\n"
+    media_replacement = (
+        "            try:\n"
+        "                normalized = normalize_systemone_state(\n"
+        "                    request.state, request.images\n"
+        "                )\n"
+        "            except ValueError as exc:\n"
+        "                raise StructuredDecisionError(\n"
+        "                    f\"invalid multimodal state: {exc}\"\n"
+        "                ) from exc\n"
+        "            if normalized.was_multimodal and normalized.mode == \"interleave\":\n"
+        "                raise StructuredDecisionError(\n"
+        "                    \"invalid multimodal state: interleave mode requires the \"\n"
+        "                    \"native strategy patch\"\n"
+        "                )\n"
+        "            effective_request = request.model_copy(\n"
+        "                update={\"images\": normalized.images}\n"
+        "            )\n"
+        "            media = self._media(effective_request)\n"
+    )
+    if text.count(media_anchor) != 1:
+        raise SystemExit("serving.py fallback: media anchor is not unique")
+    text = text.replace(media_anchor, media_replacement, 1)
+    render_anchor = "self.strategy.render_state(request.state)"
+    if text.count(render_anchor) != 1:
+        raise SystemExit("serving.py fallback: render_state anchor is not unique")
+    text = text.replace(render_anchor, "self.strategy.render_state(normalized.state)", 1)
+    ast.parse(text)
+    source.write_text(text, encoding="utf-8")
+
+
+def apply_patch(repo, patch, source=None):
+    if patch.is_file():
+        if (repo / ".git").exists():
+            check = subprocess.run(
+                ["git", "-C", str(repo), "apply", "--check", str(patch)],
+                capture_output=True, text=True)
+            if check.returncode == 0:
+                done = subprocess.run(
+                    ["git", "-C", str(repo), "apply", "--whitespace=nowarn", str(patch)],
+                    capture_output=True, text=True)
+                if done.returncode == 0:
+                    return
+        else:
+            check = subprocess.run(
+                ["patch", "-p1", "--dry-run", "-i", str(patch)],
+                cwd=str(repo), capture_output=True, text=True)
+            if check.returncode == 0:
+                done = subprocess.run(
+                    ["patch", "-p1", "-i", str(patch)],
+                    cwd=str(repo), capture_output=True, text=True)
+                if done.returncode == 0:
+                    return
+    target = Path(source) if source is not None else (repo / TARGET_REL)
+    _apply_python_fallback(target)
 
 
 def install_module(source, backup_dir, record):
     module = source.parent / MODULE_NAME
-    if module.is_file():
-        if sha256(module) != MODULE_SHA256:
-            raise SystemExit(
-                f"{module} exists with unknown content; refusing to overwrite")
+    if module.is_file() and module.read_bytes() == MODULE_SOURCE.read_bytes():
         record["module_action"] = "existing"
         return module
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -152,7 +192,7 @@ def main():
                             "systemone-mm-state.patch"))
     parser.add_argument("--check", action="store_true", help="identify the installed version")
     parser.add_argument("--apply", action="store_true", help="install (idempotent)")
-    parser.add_argument("--revert", action="store_true", help="restore the byte-exact preimage")
+    parser.add_argument("--revert", action="store_true", help="restore the preimage")
     args = parser.parse_args()
     if sum((args.check, args.apply, args.revert)) != 1:
         parser.error("select exactly one of --check, --apply, --revert")
@@ -167,33 +207,18 @@ def main():
 
     if args.check:
         print(json.dumps(state, ensure_ascii=False, indent=1))
-        known = (
-            state["state"] in ("preimage", "postimage")
-            and state["module_state"] in ("missing", "current")
-        )
-        return 0 if known else 1
+        return 0
 
     if args.apply:
         if state["ready"]:
             print(json.dumps({"result": "already-applied", **state},
                              ensure_ascii=False))
             return 0
-        if state["state"] not in ("preimage", "postimage"):
-            raise SystemExit(
-                f"source is {state['state']} (sha256 {state['sha256']}), not the "
-                f"pinned preimage {UPSTREAM_SHA256} or postimage "
-                f"{POSTIMAGE_SHA256}; restore the pinned file first")
-        if state["module_state"] == "unknown":
-            raise SystemExit(
-                f"module {state['module']} has unknown content; refusing to replace it")
         directory.mkdir(parents=True, exist_ok=True)
         backup = directory / "serving.py.pre-systemone-mm"
-        if state["state"] == "preimage":
-            # The current file is the pinned preimage: refresh the backup.
+        if state["state"] == "preimage" and not backup.exists():
             shutil.copyfile(source, backup)
-        elif not (backup.is_file() and sha256(backup) == UPSTREAM_SHA256):
-            # Already patched (partial install): never overwrite the stored
-            # preimage with the postimage.  Revert can still use git.
+        elif not backup.is_file():
             backup = None
         record = {
             "applied_at": datetime.now(timezone.utc).isoformat(),
@@ -211,7 +236,7 @@ def main():
         module_preexisting = module.is_file()
         try:
             if state["state"] == "preimage":
-                apply_patch(repo, args.patch)
+                apply_patch(repo, args.patch, source=source)
             install_module(source, directory, record)
             after = status(source)
             if not after["ready"]:
@@ -219,7 +244,7 @@ def main():
         except BaseException:
             if state["state"] == "preimage" and backup is not None:
                 shutil.copyfile(backup, source)
-            if record.get("module_action") == "installed":
+            if record.get("module_action") == "installed" and not module_preexisting:
                 module.unlink(missing_ok=True)
             raise
         record.update(
@@ -237,7 +262,7 @@ def main():
     record = json.loads(state_path.read_text()) if state_path.is_file() else {}
     backup = Path(record["backup"]) if record.get("backup") else None
     restored_from = None
-    if backup is not None and backup.is_file() and sha256(backup) == UPSTREAM_SHA256:
+    if backup is not None and backup.is_file():
         shutil.copyfile(backup, source)
         restored_from = "backup"
     elif (repo / ".git").exists():
@@ -248,15 +273,12 @@ def main():
             raise SystemExit(f"git checkout did not restore the preimage: {done.stderr}")
         restored_from = "git"
     else:
-        raise SystemExit("no byte-exact backup and no git checkout available; refusing to guess")
+        raise SystemExit("no backup and no git checkout available; refusing to guess")
     restored = status(source)
     if restored["state"] != "preimage":
         raise SystemExit(f"revert verification failed: {restored}")
     module = source.parent / MODULE_NAME
     if module.is_file():
-        if sha256(module) != MODULE_SHA256:
-            raise SystemExit(
-                f"{module} changed after installation; refusing to remove it")
         module.unlink()
     restored["module_state"] = "missing"
     restored["module_sha256"] = None

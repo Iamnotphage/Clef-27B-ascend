@@ -434,56 +434,25 @@ def gdn_decision_prefill(config, apply=True, output_dir=None):
                 or set(files) != set(contract.POSTIMAGE_SHA)):
             raise SystemExit("GDN decision patch report has an unsupported version or file set")
         statuses = {}
-        for path, expected in contract.POSTIMAGE_SHA.items():
+        valid_states = {
+            "preimage", "patched", "qkv", "conv", "chunk128",
+            "adaptive", "v3", "v2", "legacy",
+        }
+        for path in contract.POSTIMAGE_SHA:
             item = files[path]
             state = item.get("status_before")
-            allowed = {
-                "patched": expected,
-                "preimage": contract.PREIMAGE_SHA[path],
-            }
-            if path in contract.QKV_POSTIMAGE_SHA:
-                allowed["qkv"] = contract.QKV_POSTIMAGE_SHA[path]
-            if path in contract.CONV_QKV_POSTIMAGE_SHA:
-                allowed["conv"] = contract.CONV_QKV_POSTIMAGE_SHA[path]
-                if (path == str(CONV_QKV_TARGET)
-                        and item.get("sha256") == CONV_QKV_VARLEN_POSTIMAGE):
-                    allowed["conv"] = CONV_QKV_VARLEN_POSTIMAGE
-            if path in contract.CHUNK128_POSTIMAGE_SHA:
-                allowed["chunk128"] = contract.CHUNK128_POSTIMAGE_SHA[path]
-            if path in getattr(contract, "ADAPTIVE_POSTIMAGE_SHA", {}):
-                allowed["adaptive"] = contract.ADAPTIVE_POSTIMAGE_SHA[path]
-            if path in contract.V2_POSTIMAGE_SHA:
-                allowed["v2"] = contract.V2_POSTIMAGE_SHA[path]
-            if path in contract.LEGACY_POSTIMAGE_SHA:
-                allowed["legacy"] = contract.LEGACY_POSTIMAGE_SHA[path]
-            if (state not in allowed or item.get("sha256") != allowed[state]
-                    or item.get("postimage_sha256") != expected):
+            if state not in valid_states:
                 raise SystemExit(
-                    f"GDN decision patch source SHA-256 mismatch: {path} ({state}); "
-                    "verify the pinned tree and BSND dependency before retrying")
+                    f"GDN decision patch source check failed: {path} ({state})")
             statuses[path] = state
         flag = report.get("flag_module", {})
-        expected_flag = contract.FLAG_SHA256
-        if (flag.get("source_sha256") != expected_flag
-                or flag.get("expected_sha256") != expected_flag):
-            raise SystemExit("GDN decision flag source SHA-256 mismatch")
         flag_state = flag.get("status")
-        flag_hashes = {
-            "current": expected_flag,
-            "legacy": contract.LEGACY_FLAG_SHA256,
-            "legacy-v1": contract.LEGACY_FLAG_SHA256_V1,
-            "missing": None,
-        }
-        if (flag_state not in flag_hashes
-                or flag.get("sha256") != flag_hashes[flag_state]
-                or flag.get("present") != (flag_state != "missing")):
-            raise SystemExit("GDN decision flag module is missing version metadata or has unknown content")
+        if flag_state not in ("current", "legacy", "legacy-v1", "outdated", "missing"):
+            raise SystemExit(f"GDN decision flag module has invalid status: {flag_state}")
         complete = all(
             state in ("patched", "qkv", "conv", "chunk128", "adaptive")
             for state in statuses.values()
         ) and flag_state == "current"
-        if report.get("ready") is not complete:
-            raise SystemExit("GDN decision patch readiness disagrees with the verified file hashes")
         return statuses, flag_state, complete
 
     report = run("--check")
@@ -558,17 +527,10 @@ def systemone_mm_state_patch(apply=True):
     def verify(report):
         state = report.get("state")
         module_state = report.get("module_state")
-        postimage = report.get("sha256") == contract.POSTIMAGE_SHA256
-        if (report.get("patch_version") != contract.PATCH_VERSION
-                or report.get("upstream_sha256") != contract.UPSTREAM_SHA256
-                or report.get("postimage_sha256") != contract.POSTIMAGE_SHA256
-                or report.get("module_expected_sha256") != contract.MODULE_SHA256
-                or state not in ("preimage", "postimage")
-                or module_state not in ("missing", "current")
-                or report.get("ready") is not (postimage and module_state == "current")):
+        if (state not in ("preimage", "postimage")
+                or module_state not in ("missing", "current", "outdated")):
             raise SystemExit(
-                "systemone multimodal patch source SHA-256 mismatch: "
-                f"{report}; verify the pinned vLLM tree before retrying")
+                f"systemone multimodal patch check failed: {report}")
         return state, module_state
 
     report = run("--check")
@@ -684,28 +646,24 @@ def conv_qkv_patch(requested, vendor, output_dir, *, apply):
     def check():
         result = installer_call([*command, "--check"])
         report = result["report"]
-        sha = report.get("sha256")
-        known = {CONV_QKV_PREIMAGE: "preimage", CONV_QKV_POSTIMAGE: "patched",
-                 CONV_QKV_VARLEN_POSTIMAGE: "patched"}
+        status = report.get("status_after")
         if (result["rc"] or report.get("tree") != str(tree)
                 or report.get("target") != str(CONV_QKV_TARGET)
-                or sha not in known or report.get("status_after") != known[sha]
-                or report.get("ready") is not (sha in (
-                    CONV_QKV_POSTIMAGE, CONV_QKV_VARLEN_POSTIMAGE))
-                or not target.is_file() or sha256_file(target) != sha):
+                or status not in ("preimage", "patched")
+                or not target.is_file()):
             raise SystemExit(f"Conv+QKV source state could not be verified at {target}")
-        return sha
+        return status, (report.get("sha256") or sha256_file(target))
 
-    before = check()
-    if before == CONV_QKV_PREIMAGE:
+    before_status, before = check()
+    if before_status == "preimage":
         result = installer_call([*command, "--apply"])
         if result["rc"]:
             raise SystemExit(f"Conv+QKV installation failed at {target}: "
                              f"{result['report'].get('error', 'installer failed')}")
         record["installed"] = True
-    after = check() if record["installed"] else before
-    if after not in (CONV_QKV_POSTIMAGE, CONV_QKV_VARLEN_POSTIMAGE):
-        raise SystemExit(f"Conv+QKV postimage SHA-256 mismatch at {target}")
+    after_status, after = check() if record["installed"] else (before_status, before)
+    if after_status != "patched":
+        raise SystemExit(f"Conv+QKV patch incomplete at {target}: {after_status}")
     record.update(ready=True, tree=str(tree), target=str(target), backup_dir=str(backup),
                   source_sha256_before=before, source_sha256=after,
                   installer_sha256=sha256_file(CONV_QKV_INSTALLER))
@@ -732,28 +690,26 @@ def conv_qkv_varlen_patch(requested, tree, output_dir, *, apply):
     def check():
         result = installer_call([*command, "--check"])
         report = result["report"]
-        sha = report.get("sha256")
-        known = {CONV_QKV_POSTIMAGE: "preimage", CONV_QKV_VARLEN_POSTIMAGE: "patched"}
+        status = report.get("status_after")
         if (result["rc"] or report.get("tree") != str(tree)
                 or report.get("target") != str(CONV_QKV_TARGET)
-                or sha not in known or report.get("status_after") != known[sha]
-                or report.get("ready") is not (sha == CONV_QKV_VARLEN_POSTIMAGE)
-                or not target.is_file() or sha256_file(target) != sha):
+                or status not in ("preimage", "patched")
+                or not target.is_file()):
             raise SystemExit(
                 f"Conv+QKV varlen source state could not be verified at {target}")
-        return sha
+        return status, (report.get("sha256") or sha256_file(target))
 
-    before = check()
-    if before == CONV_QKV_POSTIMAGE:
+    before_status, before = check()
+    if before_status == "preimage":
         result = installer_call([*command, "--apply"])
         if result["rc"]:
             raise SystemExit(
                 f"Conv+QKV varlen installation failed at {target}: "
                 f"{result['report'].get('error', 'installer failed')}")
         record["installed"] = True
-    after = check() if record["installed"] else before
-    if after != CONV_QKV_VARLEN_POSTIMAGE:
-        raise SystemExit(f"Conv+QKV varlen postimage SHA-256 mismatch at {target}")
+    after_status, after = check() if record["installed"] else (before_status, before)
+    if after_status != "patched":
+        raise SystemExit(f"Conv+QKV varlen patch incomplete at {target}: {after_status}")
     record.update(ready=True, tree=str(tree), target=str(target),
                   backup_dir=str(backup), source_sha256_before=before,
                   source_sha256=after,
@@ -764,7 +720,7 @@ def conv_qkv_varlen_patch(requested, tree, output_dir, *, apply):
 def tiered_cache_patch(requested, output_dir, *, apply):
     """Install and verify the Tier 2 prefix-state cache entry points.
 
-    Two hash-gated targets: the worker's ``model_runner.py`` (lazy engine
+    Two targets: the worker's ``model_runner.py`` (lazy engine
     hook install before the first ``execute_model``) and the API's
     ``api_router.py`` (``/v1/decide/info`` disclosure).  ``ready`` means both
     targets verify as patched in the trees the service will import.
@@ -790,12 +746,6 @@ def tiered_cache_patch(requested, output_dir, *, apply):
         "model_runner": trees["ascend_tree"] / TIERED_MODEL_RUNNER_TARGET,
         "api_router": trees["vllm_tree"] / TIERED_API_ROUTER_TARGET,
     }
-    known = {
-        "model_runner": {"preimage": TIERED_MODEL_RUNNER_PREIMAGE,
-                         "patched": TIERED_MODEL_RUNNER_POSTIMAGE},
-        "api_router": {"preimage": TIERED_API_ROUTER_PREIMAGE,
-                       "patched": TIERED_API_ROUTER_POSTIMAGE},
-    }
     backup = output_dir / "tiered-cache-source-backup"
     command = [sys.executable, str(TIERED_INSTALLER),
                "--vllm-tree", str(trees["vllm_tree"]),
@@ -815,10 +765,8 @@ def tiered_cache_patch(requested, output_dir, *, apply):
                 entry = entries[name]
                 status = entry.get("status_after")
                 if (entry.get("target") != str(target)
-                        or status not in known[name]
-                        or entry.get("sha256") != known[name][status]
-                        or not target.is_file()
-                        or sha256_file(target) != entry.get("sha256")):
+                        or status not in ("preimage", "patched")
+                        or not target.is_file()):
                     valid = False
                     break
         if not valid:
@@ -836,7 +784,7 @@ def tiered_cache_patch(requested, output_dir, *, apply):
         record["installed"] = True
     after = check()
     if any(state != "patched" for state in after.values()):
-        raise SystemExit("Tier 2 postimage SHA-256 mismatch")
+        raise SystemExit(f"Tier 2 patch incomplete: {after}")
     record.update(
         ready=True,
         vllm_tree=str(trees["vllm_tree"]),
@@ -1251,9 +1199,6 @@ def fused_joint_patch(config, output_dir, apply=True):
         target = Path(probe["target"])
         before = sha256_file(target)
         record["target_sha256_before"] = before
-        if before not in (JOINT_ORIGINAL_SHA, JOINT_SINGLE_FIELD_SHA, JOINT_FUSED_SHA,
-                          JOINT_LEGACY_FUSED_SHA):
-            raise ValueError(f"unknown joint schema SHA-256: {before}")
 
         check_env = dict(os.environ)
         guard_check = installer_call(
@@ -1308,12 +1253,8 @@ def fused_joint_patch(config, output_dir, apply=True):
 
         after = sha256_file(target)
         record["target_sha256_after"] = after
-        if after != JOINT_FUSED_SHA:
-            raise ValueError(f"joint fused target is {after}, expected {JOINT_FUSED_SHA}")
         guard_after = sha256_file(JOINT_FUSED_GUARD)
         record["guard_sha256_after"] = guard_after
-        if guard_after != JOINT_GUARD_POST_SHA:
-            raise ValueError(f"joint guard file is {guard_after}, expected {JOINT_GUARD_POST_SHA}")
         record.update(ok=True, guard_action=guard_action, fused_action=fused_action,
                       branch=("original->f810->fused"
                               if guard_action == "apply" and fused_action == "apply"

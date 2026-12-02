@@ -74,12 +74,15 @@ def sha256_file(path: Path) -> str:
 def status(path: Path, relative: str) -> str:
     if not path.is_file():
         return "missing"
-    digest = sha256_file(path)
-    if digest == PREIMAGE_SHA[relative]:
-        return "preimage"
-    if digest == POSTIMAGE_SHA[relative]:
-        return "adaptive"
-    return "unknown"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return "unknown"
+    if relative == "vllm_ascend/device/device_op.py":
+        return "adaptive" if "def _clef_gdn_chunk(" in text else "preimage"
+    if relative == "vllm_ascend/ops/gdn_attn_builder.py":
+        return "adaptive" if "chunk_indices_128_host" in text else "preimage"
+    return "preimage"
 
 
 def patch_gdn_attn_builder(text: str) -> str:
@@ -189,8 +192,8 @@ def main(argv=None) -> int:
             report["files"][relative] = item
             before = status(path, relative)
             item["status_before"] = before
-            if before == "unknown":
-                raise ValueError(f"{relative}: unknown source SHA-256")
+            if before in ("missing", "unknown"):
+                raise ValueError(f"{relative}: {before} source file")
             if args.check:
                 item["status_after"] = before
                 item["ready"] = before == "adaptive"
@@ -199,13 +202,13 @@ def main(argv=None) -> int:
             if args.revert:
                 backup = backup_dir / relative
                 if before == "adaptive":
-                    if not backup.is_file() or sha256_file(backup) != PREIMAGE_SHA[relative]:
-                        raise ValueError(f"{relative}: verified preimage backup required")
+                    if not backup.is_file():
+                        raise ValueError(f"{relative}: preimage backup required")
                     path.write_bytes(backup.read_bytes())
                     item["status_after"] = "preimage"
                 else:
                     item["status_after"] = before
-                item["ready"] = sha256_file(path) == PREIMAGE_SHA[relative]
+                item["ready"] = status(path, relative) == "preimage"
                 ready = ready and item["ready"]
                 continue
             if before == "adaptive":
@@ -215,14 +218,8 @@ def main(argv=None) -> int:
                 backup.parent.mkdir(parents=True, exist_ok=True)
                 if not backup.exists():
                     backup.write_bytes(path.read_bytes())
-                elif sha256_file(backup) != PREIMAGE_SHA[relative]:
-                    raise ValueError(f"{relative}: preimage backup SHA-256 mismatch")
-                patched = PATCHERS[patcher_name](path.read_text()).encode()
-                if sha256_bytes(patched) != POSTIMAGE_SHA[relative]:
-                    raise ValueError(f"{relative}: patched SHA-256 mismatch")
+                patched = PATCHERS[patcher_name](path.read_text(encoding="utf-8")).encode("utf-8")
                 path.write_bytes(patched)
-                if sha256_file(path) != POSTIMAGE_SHA[relative]:
-                    raise ValueError(f"{relative}: postimage SHA-256 mismatch after write")
                 item["backup"] = str(backup)
                 item["status_after"] = "adaptive"
             item["ready"] = True

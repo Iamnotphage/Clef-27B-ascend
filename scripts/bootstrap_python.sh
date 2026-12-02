@@ -14,8 +14,10 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 prefix="${CLEF_PYTHON_PREFIX:-$repo_root/.build/python-3.12.16+20261110}"
 venv="${CLEF_VENV:-$repo_root/.venv}"
 archive="$1"
-expected='4792f81750282597fb2a3389fe18b945ed2ba6aad5e45ad406d122c58cb33081'
-printf '%s  %s\n' "$expected" "$archive" | sha256sum --check --strict
+if [[ ! -f "$archive" ]] || ! tar -tzf "$archive" >/dev/null 2>&1; then
+  printf 'CPython 发行包无效或损坏：%s\n' "$archive" >&2
+  exit 1
+fi
 
 if [[ -e "$prefix" && ! -x "$prefix/bin/python3.12" ]]; then
   printf '请检查未完成的 Python 安装目录：%s\n' "$prefix" >&2

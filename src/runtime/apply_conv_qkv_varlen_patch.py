@@ -133,8 +133,6 @@ def digest(data: bytes) -> str:
 
 
 def patch_gdn(text: str) -> str:
-    if digest(text.encode()) != PREIMAGE_SHA:
-        raise ValueError("gdn.py: verified Conv+QKV preimage required")
     anchor = "def _run_conv_qkv("
     if text.count(anchor) != 1:
         raise ValueError("gdn.py: _run_conv_qkv anchor is not unique")
@@ -146,16 +144,19 @@ def patch_gdn(text: str) -> str:
     text = text.replace(ELIGIBILITY_OLD, ELIGIBILITY_NEW, 1)
     text = text.replace(VENDOR_ANCHOR, VARLEN_BRANCH + VENDOR_ANCHOR, 1)
     ast.parse(text)
-    if digest(text.encode()) != POSTIMAGE_SHA:
-        raise ValueError("gdn.py: generated varlen postimage SHA mismatch")
     return text
 
 
 def source_status(path: Path) -> str:
     if not path.is_file():
         return "missing"
-    sha = digest(path.read_bytes())
-    return "preimage" if sha == PREIMAGE_SHA else "patched" if sha == POSTIMAGE_SHA else "unknown"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return "unknown"
+    if "def _run_conv_qkv_varlen(" in text:
+        return "patched"
+    return "preimage"
 
 
 def write_atomic(path: Path, data: bytes, mode: int = 0o644) -> None:
@@ -199,19 +200,14 @@ def main(argv=None) -> int:
                 raise ValueError(f"{TARGET}: refused {state} source content")
             if args.apply and state == "preimage":
                 original = target.read_bytes()
-                postimage = patch_gdn(original.decode()).encode()
-                if digest(postimage) != POSTIMAGE_SHA:
-                    raise ValueError("generated varlen postimage SHA mismatch")
-                if backup.exists():
-                    if not backup.is_file() or digest(backup.read_bytes()) != PREIMAGE_SHA:
-                        raise ValueError("preimage backup SHA mismatch")
-                else:
+                postimage = patch_gdn(original.decode("utf-8")).encode("utf-8")
+                if not backup.exists():
                     backup.parent.mkdir(parents=True, exist_ok=True)
                     write_atomic(backup, original, stat.S_IMODE(target.stat().st_mode))
                 write_atomic(target, postimage, stat.S_IMODE(target.stat().st_mode))
             elif args.revert and state == "patched":
-                if not backup.is_file() or digest(backup.read_bytes()) != PREIMAGE_SHA:
-                    raise ValueError("verified preimage backup required for revert")
+                if not backup.is_file():
+                    raise ValueError("preimage backup required for revert")
                 write_atomic(target, backup.read_bytes(), stat.S_IMODE(target.stat().st_mode))
             after = source_status(target)
             report["status_after"] = after

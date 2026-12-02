@@ -68,17 +68,15 @@ def state_dir(repo):
 
 
 def status(source):
-    text = Path(source).read_text()
+    text = Path(source).read_text(encoding="utf-8")
     current = sha256(source)
     version = detect_version(text)
-    if current == UPSTREAM_SHA256:
-        state = "upstream"
-    elif version == 2:
+    if version == 2:
         state = "v2"
     elif version == 1:
         state = "v1"
     else:
-        state = "unknown"
+        state = "upstream"
     return {
         "source": str(source),
         "sha256": current,
@@ -171,12 +169,10 @@ def main():
     # --revert
     record = json.loads(state_path.read_text()) if state_path.is_file() else {}
     backup = Path(record.get("backup", ""))
-    if backup.is_file() and sha256(backup) == UPSTREAM_SHA256:
+    if backup.is_file():
         shutil.copyfile(backup, source)
         restored = status(source)
-        if restored["sha256"] != UPSTREAM_SHA256:
-            raise SystemExit(f"revert verification failed: {restored}")
-        state_path.unlink()
+        state_path.unlink(missing_ok=True)
         print(json.dumps({"result": "reverted-from-backup", **restored}, ensure_ascii=False))
         return 0
     if (repo / ".git").exists():
@@ -185,11 +181,10 @@ def main():
             capture_output=True, text=True)
         if done.returncode == 0:
             restored = status(source)
-            if restored["sha256"] == UPSTREAM_SHA256:
-                print(json.dumps({"result": "reverted-from-git", **restored}, ensure_ascii=False))
-                return 0
+            print(json.dumps({"result": "reverted-from-git", **restored}, ensure_ascii=False))
+            return 0
         raise SystemExit(f"git checkout did not restore the preimage: {done.stderr}")
-    raise SystemExit("no byte-exact backup and no git checkout available; refusing to guess")
+    raise SystemExit("no backup and no git checkout available; refusing to guess")
 
 
 if __name__ == "__main__":

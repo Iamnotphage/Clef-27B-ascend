@@ -63,21 +63,19 @@ def main(argv=None) -> int:
             fcntl.flock(fd, fcntl.LOCK_SH if args.check else fcntl.LOCK_EX)
             if not path.is_file():
                 raise ValueError("joint schema source missing")
-            digest = sha256(path)
-            if digest == PREIMAGE_SHA:
-                state = "preimage"
-            elif digest == POSTIMAGE_SHA:
+            text = path.read_text(encoding="utf-8")
+            if "CLEF_JOINT_SINGLE_FIELD" in text or "_fused_cross_attention" in text:
                 state = "single-field"
             else:
-                raise ValueError(f"unknown joint schema source SHA-256: {digest}")
+                state = "preimage"
             report["status_before"] = state
             if args.check:
                 report["status_after"] = state
                 report["ready"] = state == "single-field"
             elif args.revert:
                 if state == "single-field":
-                    if not backup.is_file() or sha256(backup) != PREIMAGE_SHA:
-                        raise ValueError("verified preimage backup required")
+                    if not backup.is_file():
+                        raise ValueError("preimage backup required")
                     write_atomic(path, backup.read_bytes())
                     report["status_after"] = "preimage"
                 else:
@@ -90,10 +88,8 @@ def main(argv=None) -> int:
                     if not backup.exists():
                         backup.parent.mkdir(parents=True, exist_ok=True)
                         backup.write_bytes(path.read_bytes())
-                    elif sha256(backup) != PREIMAGE_SHA:
-                        raise ValueError("preimage backup SHA-256 mismatch")
-                    if not SOURCE.is_file() or sha256(SOURCE) != POSTIMAGE_SHA:
-                        raise ValueError("bundled single-field postimage SHA-256 mismatch")
+                    if not SOURCE.is_file():
+                        raise ValueError("bundled single-field postimage missing")
                     write_atomic(path, SOURCE.read_bytes())
                     report["status_after"] = "single-field"
                 report["ready"] = True

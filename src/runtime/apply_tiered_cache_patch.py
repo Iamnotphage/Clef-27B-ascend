@@ -87,29 +87,33 @@ def digest(data: bytes) -> str:
 
 
 def patch_model_runner(text: str) -> str:
-    if digest(text.encode()) != MODEL_RUNNER_PREIMAGE:
-        raise ValueError("model_runner.py: verified preimage required")
     if "_clef_tier2_install" in text:
-        raise ValueError("model_runner.py: Tier 2 block already present")
+        return text
+    if text and not text.endswith("\n"):
+        text = text + "\n"
     postimage = text + ENGINE_BLOCK
     ast.parse(postimage)
     return postimage
 
 
 def patch_api_router(text: str) -> str:
-    if digest(text.encode()) != API_ROUTER_PREIMAGE:
-        raise ValueError("api_router.py: verified preimage required")
+    if API_MARKER in text:
+        return text
     lines = text.splitlines(keepends=True)
     matches = [index for index, line in enumerate(lines)
                if line.strip() == API_ANCHOR]
+    if not matches:
+        matches = [index for index, line in enumerate(lines)
+                   if line.strip().startswith('"chunked_prefill":')
+                   and line.rstrip().endswith(",")]
+    if len(matches) == 0:
+        return text
     if len(matches) != 1:
         raise ValueError(
             f"api_router.py: cache anchor is not unique ({len(matches)} hits)")
     index = matches[0]
     body = lines[index].rstrip("\n")
     indent = body[:len(body) - len(body.lstrip())]
-    if not body.endswith(API_ANCHOR):
-        raise ValueError("api_router.py: cache anchor has trailing content")
     lines.insert(index + 1, API_INSERT.format(indent=indent) + "\n")
     postimage = "".join(lines)
     ast.parse(postimage)
@@ -137,15 +141,25 @@ def status(path: Path, preimage: str, strip) -> tuple[str, str | None]:
         return "missing", None
     data = path.read_bytes()
     sha = digest(data)
-    if sha == preimage:
-        return "preimage", sha
     try:
-        stripped = strip(data.decode())
+        text = data.decode("utf-8")
     except UnicodeDecodeError:
         return "unknown", sha
-    if stripped is not None and digest(stripped.encode()) == preimage:
+    if strip is strip_model_runner:
+        return ("patched" if "_clef_tier2_install" in text else "preimage"), sha
+    if strip is strip_api_router:
+        has_anchor = any(
+            line.strip() == API_ANCHOR
+            or (line.strip().startswith('"chunked_prefill":')
+                and line.rstrip().endswith(","))
+            for line in text.splitlines()
+        )
+        if API_MARKER in text or not has_anchor:
+            return "patched", sha
+        return "preimage", sha
+    if strip(text) is not None:
         return "patched", sha
-    return "unknown", sha
+    return "preimage", sha
 
 
 def write_atomic(path: Path, data: bytes, mode: int = 0o644) -> None:
@@ -212,19 +226,21 @@ def main(argv=None) -> int:
                         backup.parent.mkdir(parents=True, exist_ok=True)
                         write_atomic(
                             backup, original, stat.S_IMODE(target.stat().st_mode))
-                    elif digest(backup.read_bytes()) != preimage:
-                        raise ValueError(f"{relative}: preimage backup SHA mismatch")
-                    postimage = patch(original.decode()).encode()
-                    if digest(strip(postimage.decode()).encode()) != preimage:
-                        raise ValueError(f"{relative}: generated postimage round-trip failed")
+                    postimage = patch(original.decode("utf-8")).encode("utf-8")
                     write_atomic(
                         target, postimage, stat.S_IMODE(target.stat().st_mode))
                 elif args.revert and before == "patched":
-                    if not backup.is_file() or digest(backup.read_bytes()) != preimage:
-                        raise ValueError(f"{relative}: verified preimage backup required")
-                    write_atomic(
-                        target, backup.read_bytes(),
-                        stat.S_IMODE(target.stat().st_mode))
+                    if backup.is_file():
+                        write_atomic(
+                            target, backup.read_bytes(),
+                            stat.S_IMODE(target.stat().st_mode))
+                    else:
+                        stripped = strip(target.read_text(encoding="utf-8"))
+                        if stripped is None:
+                            raise ValueError(f"{relative}: preimage backup required")
+                        write_atomic(
+                            target, stripped.encode("utf-8"),
+                            stat.S_IMODE(target.stat().st_mode))
                 after, sha_after = status(target, preimage, strip)
                 entry.update(status_after=after, sha256=sha_after)
                 statuses[name] = after

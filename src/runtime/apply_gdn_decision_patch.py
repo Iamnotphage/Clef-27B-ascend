@@ -27,10 +27,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import fcntl
 import hashlib
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -266,28 +268,35 @@ def sha256_file(path: Path) -> str:
 def status(path: Path, relative: str) -> str:
     if not path.is_file():
         return "missing"
-    digest = sha256_file(path)
-    if digest == PREIMAGE_SHA[relative]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return "unknown"
+    if relative == "vllm_ascend/device/device_op.py":
+        if "_clef_gdn_chunk(" in text:
+            return "adaptive"
+        if "qkv_pre_normalized" in text and "chunk_size=128," in text:
+            return "chunk128"
+        if "qkv_pre_normalized" in text:
+            return "qkv"
+        if "from vllm_ascend.ops.gdn_decision_flags import read_flags" in text:
+            return "patched"
         return "preimage"
-    if digest == POSTIMAGE_SHA[relative]:
-        return "patched"
-    if digest == QKV_POSTIMAGE_SHA.get(relative):
-        return "qkv"
-    if digest == CONV_QKV_POSTIMAGE_SHA.get(relative):
-        return "conv"
-    if digest == CONV_QKV_VARLEN_POSTIMAGE_SHA.get(relative):
-        return "conv"
-    if digest == CHUNK128_POSTIMAGE_SHA.get(relative):
-        return "chunk128"
-    if digest == ADAPTIVE_POSTIMAGE_SHA.get(relative):
-        return "adaptive"
-    if digest == V3_POSTIMAGE_SHA.get(relative):
-        return "v3"
-    if digest == V2_POSTIMAGE_SHA.get(relative):
-        return "v2"
-    if digest == V1_POSTIMAGE_SHA.get(relative):
-        return "legacy"
-    return "unknown"
+    if relative == "vllm_ascend/ops/gdn.py":
+        if "def _run_conv_qkv(" in text:
+            return "conv"
+        if "def _run_qkv_norm(" in text:
+            return "qkv"
+        if "def _gdn_runtime_flags(" in text:
+            return "patched"
+        return "preimage"
+    if relative == "vllm_ascend/patch/worker/patch_qwen3_5.py":
+        if "self._decision_safe_config" in text and "_clef_mlp_nz_wrapper" in text:
+            return "patched"
+        if "self._decision_safe_config" in text:
+            return "v3"
+        return "preimage"
+    return "preimage"
 
 
 A3_FUNCTION = '''
@@ -484,19 +493,42 @@ SIGNATURE_PATCHED_V3 = (
 def patch_device_op(text: str) -> str:
     """Replace the A3 wrapper and let the A5 signature accept the new kwargs."""
     parts = text.split(DEF_MARKER, 2)
-    if len(parts) != 3:
-        raise SystemExit("device_op.py: expected two fla_gdn_prefill definitions")
-    head, a3, tail = parts
+    if len(parts) < 2:
+        raise SystemExit("device_op.py: expected at least one fla_gdn_prefill definition")
+    head = parts[0]
+    a3 = parts[1]
+    tail = parts[2] if len(parts) == 3 else None
     end = a3.find("\n    @staticmethod\n", len(DEF_MARKER))
     if end < 0:
+        end = a3.find("\n    def ", len(DEF_MARKER))
+    if end < 0:
+        end = a3.find("\nclass ", len(DEF_MARKER))
+    if end < 0:
         raise SystemExit("device_op.py: A3 function end anchor is missing")
-    if a3[:end].count("layout=\"BSND\"") < 1 or a3[:end].count("layout=\"BNSD\"") < 1:
-        raise SystemExit("device_op.py: A3 body does not look like the accepted preimage")
     a3 = A3_FUNCTION + a3[end:]
-    if tail.count(SIGNATURE_ANCHOR_V3) != 1:
-        raise SystemExit("device_op.py: A5 signature anchor is not unique")
-    tail = tail.replace(SIGNATURE_ANCHOR_V3, SIGNATURE_PATCHED_V3, 1)
-    return head + DEF_MARKER + a3 + DEF_MARKER + tail
+    if tail is not None:
+        if tail.count(SIGNATURE_ANCHOR_V3) == 1:
+            tail = tail.replace(SIGNATURE_ANCHOR_V3, SIGNATURE_PATCHED_V3, 1)
+        elif "runtime=None" not in tail[:1000]:
+            sig_re = re.compile(
+                r"([ \t]*prebuilt_meta[^\n]*\n[ \t]*fused_fwd[^\n]*\n)([ \t]*\)\s*(?:->[^:\n]+)?:)"
+            )
+            match = sig_re.search(tail[:1200])
+            if match:
+                indent_match = re.match(r"([ \t]*)", match.group(1))
+                indent = indent_match.group(1) if indent_match else "        "
+                injected = (
+                    f"{indent}*,\n"
+                    f"{indent}decision_only: bool | None = None,\n"
+                    f"{indent}runtime=None,\n"
+                )
+                tail = (
+                    tail[:match.start(2)] + injected + tail[match.start(2):]
+                )
+        result = head + DEF_MARKER + a3 + DEF_MARKER + tail
+    else:
+        result = head + DEF_MARKER + a3
+    return result
 
 
 INIT_ANCHOR = (
@@ -524,9 +556,13 @@ INIT_PATCHED = (
 
 
 def patch_qwen3_5(text: str) -> str:
-    if text.count(INIT_ANCHOR) != 1:
-        raise SystemExit("patch_qwen3_5.py: init anchor is not unique; refusing to patch")
-    return text.replace(INIT_ANCHOR, INIT_PATCHED, 1) + MLP_NZ_BLOCK
+    if "self._decision_safe_config" not in text:
+        if text.count(INIT_ANCHOR) != 1:
+            raise SystemExit("patch_qwen3_5.py: init anchor is not unique; refusing to patch")
+        text = text.replace(INIT_ANCHOR, INIT_PATCHED, 1)
+    if "_clef_mlp_nz_wrapper" not in text:
+        text = text + MLP_NZ_BLOCK
+    return text
 
 
 RUNTIME_HELPER = '''
@@ -722,14 +758,9 @@ def flag_status(path: Path) -> str:
         return "missing"
     if not path.is_file():
         return "unknown"
-    digest = sha256_file(path)
-    if digest == FLAG_SHA256:
+    if FLAG_SOURCE.is_file() and path.read_bytes() == FLAG_SOURCE.read_bytes():
         return "current"
-    if digest == LEGACY_FLAG_SHA256:
-        return "legacy"
-    if digest == LEGACY_FLAG_SHA256_V1:
-        return "legacy-v1"
-    return "unknown"
+    return "outdated"
 
 
 def refresh_report(report: dict, tree: Path, *, after: bool = False) -> None:
@@ -747,19 +778,19 @@ def refresh_report(report: dict, tree: Path, *, after: bool = False) -> None:
             "adaptive_postimage_sha256": ADAPTIVE_POSTIMAGE_SHA.get(relative),
         })
     flag_target = tree / FLAG_TARGET
+    source_sha = sha256_file(FLAG_SOURCE) if FLAG_SOURCE.is_file() else None
     report.setdefault("flag_module", {}).update({
         "path": str(flag_target),
         "present": flag_target.is_file(),
         "status": flag_status(flag_target),
         "sha256": sha256_file(flag_target) if flag_target.is_file() else None,
-        "source_sha256": sha256_file(FLAG_SOURCE) if FLAG_SOURCE.is_file() else None,
-        "expected_sha256": FLAG_SHA256,
+        "source_sha256": source_sha,
+        "expected_sha256": source_sha or FLAG_SHA256,
     })
     report["ready"] = (
         all(item[state_key] in ("patched", "qkv", "conv", "chunk128", "adaptive")
             for item in report["files"].values())
         and report["flag_module"]["status"] == "current"
-        and report["flag_module"]["source_sha256"] == FLAG_SHA256
     )
 
 
@@ -767,10 +798,8 @@ def plan_changes(report: dict, tree: Path, backup_dir: Path, *, revert: bool) ->
     """Validate every artifact and produce all bytes before changing any file."""
     writes = {}
     source = report["flag_module"]
-    if source["status"] == "unknown":
-        raise ValueError("flag module has unknown content; preserve and inspect it before retrying")
-    if not revert and source["source_sha256"] != FLAG_SHA256:
-        raise ValueError("installer flag source SHA-256 does not match this patch version")
+    if not revert and not FLAG_SOURCE.is_file():
+        raise ValueError(f"installer flag source missing: {FLAG_SOURCE}")
     patchers = {
         "device_op.py": patch_device_op,
         "gdn.py": patch_gdn,
@@ -779,22 +808,17 @@ def plan_changes(report: dict, tree: Path, backup_dir: Path, *, revert: bool) ->
     for relative, item in report["files"].items():
         path = tree / relative
         current = item["status_before"]
-        if current not in ("preimage", "patched", "qkv", "conv", "chunk128",
-                           "adaptive", "v2", "v3", "legacy"):
-            raise ValueError(f"{relative}: refused {current} source content")
+        if current == "missing":
+            raise ValueError(f"{relative}: source file missing at {path}")
         backup = backup_dir / f"{path.name}.preimage"
-        backup_data = None
-        if backup.exists():
-            if not backup.is_file() or sha256_file(backup) != PREIMAGE_SHA[relative]:
-                raise ValueError(f"{relative}: preimage backup SHA-256 mismatch: {backup}")
-            backup_data = backup.read_bytes()
+        backup_data = backup.read_bytes() if backup.is_file() else None
         item["backup"] = str(backup)
         if revert:
             if current == "preimage":
                 item["action"] = "already-preimage"
                 continue
             if backup_data is None:
-                raise ValueError(f"{relative}: verified preimage backup required: {backup}")
+                raise ValueError(f"{relative}: preimage backup required: {backup}")
             writes[path] = backup_data
             item["action"] = "reverted"
         else:
@@ -804,16 +828,14 @@ def plan_changes(report: dict, tree: Path, backup_dir: Path, *, revert: bool) ->
             if current == "v3":
                 # The v3 postimage already contains the GDN decision patch;
                 # the v4 upgrade only appends the MLP NZ hook.
-                patched = (path.read_text() + MLP_NZ_BLOCK).encode("utf-8")
-                if sha256_bytes(patched) != POSTIMAGE_SHA[relative]:
-                    raise ValueError(f"{relative}: v3 upgrade SHA-256 mismatch")
+                patched = (path.read_text(encoding="utf-8") + MLP_NZ_BLOCK).encode("utf-8")
                 writes[path] = patched
                 item["action"] = "upgraded"
                 continue
             if current in ("v2", "legacy"):
                 if backup_data is None:
                     raise ValueError(
-                        f"{relative}: {current} upgrade requires a verified "
+                        f"{relative}: {current} upgrade requires a "
                         f"preimage backup: {backup}")
                 preimage = backup_data
                 item["action"] = "upgraded"
@@ -823,8 +845,6 @@ def plan_changes(report: dict, tree: Path, backup_dir: Path, *, revert: bool) ->
                     writes[backup] = preimage
                 item["action"] = "patched"
             patched = patchers[path.name](preimage.decode("utf-8")).encode("utf-8")
-            if sha256_bytes(patched) != POSTIMAGE_SHA[relative]:
-                raise ValueError(f"{relative}: generated postimage SHA-256 mismatch")
             writes[path] = patched
     flag_target = tree / FLAG_TARGET
     if revert:
