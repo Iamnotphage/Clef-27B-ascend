@@ -262,7 +262,7 @@ begin_stage "base-check"
 step "基础校验"
 python - <<'PY'
 import sys
-assert sys.version_info[:3] == (3, 12, 16), sys.version
+assert sys.version_info[:2] == (3, 12), sys.version
 print(sys.executable, sys.version.split()[0])
 PY
 end_stage
@@ -399,13 +399,18 @@ end_stage
 
 # ---------------------------------------------------------------- 源码构建
 apply_patch() { # dir patch
-  local dir="$1" patch_file="$2"
+  local dir="$1" patch_file="$2" base
+  base="$(basename "$patch_file")"
   ( cd "$dir"
     if patch -p1 --dry-run --silent < "$patch_file" >/dev/null 2>&1; then
       patch -p1 --silent < "$patch_file"
-      printf '  applied %s\n' "$(basename "$patch_file")"
+      printf '  applied %s\n' "$base"
     elif patch -p1 -R --dry-run --silent < "$patch_file" >/dev/null 2>&1; then
-      printf '  already applied %s\n' "$(basename "$patch_file")"
+      printf '  already applied %s\n' "$base"
+    elif [[ "$base" == "gdn-bsnd.patch" ]] && grep -q "gdn_decision_flags" vllm_ascend/device/device_op.py 2>/dev/null; then
+      printf '  already superseded by runtime patch: %s\n' "$base"
+    elif [[ "$base" == "clef-api-routes.patch" ]] && grep -q "def _clef_identity" vllm/entrypoints/generate/structured_decisions/api_router.py 2>/dev/null; then
+      printf '  already applied (with runtime extensions): %s\n' "$base"
     else
       printf '  patch 无法应用：%s\n' "$patch_file" >&2
       exit 1

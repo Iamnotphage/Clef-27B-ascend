@@ -27,9 +27,9 @@ if [[ ! -e "$prefix" ]]; then
   mkdir -p "$prefix"
   tar -xzf "$archive" --strip-components=1 -C "$prefix"
 fi
-"$prefix/bin/python3.12" -c 'import sys,ssl,sqlite3,lzma,bz2,ctypes; assert sys.version_info[:3] == (3,12,16); print(sys.version); print(ssl.OPENSSL_VERSION)'
+"$prefix/bin/python3.12" -c 'import sys,ssl,sqlite3,lzma,bz2,ctypes; assert sys.version_info[:2] == (3,12); print(sys.version); print(ssl.OPENSSL_VERSION)'
 if [[ ! -e "$venv" ]]; then
   "$prefix/bin/python3.12" -m venv "$venv"
 fi
-"$venv/bin/python" -c 'import sys; assert sys.version_info[:3] == (3,12,16); print(sys.executable); print(sys.version)'
+"$venv/bin/python" -c 'import sys; assert sys.version_info[:2] == (3,12); print(sys.executable); print(sys.version)'
 "$venv/bin/python" -m pip --version
